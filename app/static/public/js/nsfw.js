@@ -1,4 +1,4 @@
-﻿(() => {
+(() => {
   const imagePromptInput = document.getElementById('imagePromptInput');
   const videoPromptInput = document.getElementById('videoPromptInput');
   const ratioSelect = document.getElementById('ratioSelect');
@@ -75,6 +75,138 @@
     }
   }
 
+  function ensureVideoRenameDialog() {
+    let overlay = document.getElementById('nsfwVideoRenameDialog');
+    if (overlay) return overlay;
+    const style = document.createElement('style');
+    style.textContent = `
+      .nsfw-rename-dialog-overlay {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+        background: rgba(15, 23, 42, 0.45);
+        backdrop-filter: blur(8px);
+        z-index: 500;
+      }
+      .nsfw-rename-dialog-overlay.hidden { display: none; }
+      .nsfw-rename-dialog {
+        width: min(420px, calc(100vw - 32px));
+        border-radius: 16px;
+        border: 1px solid var(--border);
+        background: var(--nsfw-surface, var(--bg));
+        color: var(--fg);
+        box-shadow: 0 24px 80px rgba(15, 23, 42, 0.28);
+        padding: 18px;
+      }
+      .nsfw-rename-dialog-title {
+        font-size: 16px;
+        font-weight: 600;
+      }
+      .nsfw-rename-dialog-desc {
+        margin-top: 6px;
+        font-size: 13px;
+        line-height: 1.6;
+        color: var(--accents-5);
+      }
+      .nsfw-rename-dialog-input {
+        width: 100%;
+        margin-top: 14px;
+        border-radius: 12px;
+        border: 1px solid var(--border);
+        background: var(--accents-1);
+        color: var(--fg);
+        padding: 12px 14px;
+        outline: none;
+      }
+      .nsfw-rename-dialog-actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: 10px;
+        margin-top: 16px;
+      }
+      html[data-theme='dark'] .nsfw-rename-dialog {
+        background: #141b25;
+        border-color: #2b3440;
+        box-shadow: 0 24px 80px rgba(0, 0, 0, 0.45);
+      }
+      html[data-theme='dark'] .nsfw-rename-dialog-input {
+        background: #101722;
+        border-color: #2b3440;
+        color: #f5f7fb;
+      }
+    `;
+    document.head.appendChild(style);
+    overlay = document.createElement('div');
+    overlay.id = 'nsfwVideoRenameDialog';
+    overlay.className = 'nsfw-rename-dialog-overlay hidden';
+    overlay.innerHTML = `
+      <div class="nsfw-rename-dialog" role="dialog" aria-modal="true" aria-labelledby="nsfwVideoRenameDialogTitle">
+        <div id="nsfwVideoRenameDialogTitle" class="nsfw-rename-dialog-title">重命名视频</div>
+        <div class="nsfw-rename-dialog-desc">新的名称会写入本地元数据，并同步到视频选择与缓存管理。</div>
+        <input id="nsfwVideoRenameDialogInput" class="nsfw-rename-dialog-input" type="text" maxlength="120" placeholder="输入视频名称">
+        <div class="nsfw-rename-dialog-actions">
+          <button id="nsfwVideoRenameDialogCancel" type="button" class="geist-button-outline">取消</button>
+          <button id="nsfwVideoRenameDialogClear" type="button" class="geist-button-outline">恢复默认</button>
+          <button id="nsfwVideoRenameDialogOk" type="button" class="geist-button">保存</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+    return overlay;
+  }
+
+  function openVideoRenameDialog(initialValue = '') {
+    const overlay = ensureVideoRenameDialog();
+    const input = overlay.querySelector('#nsfwVideoRenameDialogInput');
+    const okBtn = overlay.querySelector('#nsfwVideoRenameDialogOk');
+    const clearBtn = overlay.querySelector('#nsfwVideoRenameDialogClear');
+    const cancelBtn = overlay.querySelector('#nsfwVideoRenameDialogCancel');
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (value) => {
+        if (done) return;
+        done = true;
+        overlay.classList.add('hidden');
+        overlay.removeEventListener('click', handleOverlayClick);
+        document.removeEventListener('keydown', handleKeydown, true);
+        okBtn.removeEventListener('click', handleOk);
+        clearBtn.removeEventListener('click', handleClear);
+        cancelBtn.removeEventListener('click', handleCancel);
+        resolve(value);
+      };
+      const handleOk = () => finish(String(input.value || '').trim());
+      const handleClear = () => finish('');
+      const handleCancel = () => finish(null);
+      const handleOverlayClick = (event) => {
+        if (event.target === overlay) finish(null);
+      };
+      const handleKeydown = (event) => {
+        if (overlay.classList.contains('hidden')) return;
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          finish(null);
+        } else if (event.key === 'Enter') {
+          event.preventDefault();
+          handleOk();
+        }
+      };
+      input.value = String(initialValue || '').trim();
+      overlay.classList.remove('hidden');
+      overlay.addEventListener('click', handleOverlayClick);
+      document.addEventListener('keydown', handleKeydown, true);
+      okBtn.addEventListener('click', handleOk);
+      clearBtn.addEventListener('click', handleClear);
+      cancelBtn.addEventListener('click', handleCancel);
+      window.setTimeout(() => {
+        input.focus();
+        input.select();
+      }, 0);
+    });
+  }
+
   function setLightboxKeyboardShift(px) {
     if (!lightbox) return;
     const safe = Math.max(0, Math.round(Number(px) || 0));
@@ -106,6 +238,71 @@
     if (!raw) return '-';
     if (raw.length <= 12) return raw;
     return `${raw.slice(0, 6)}...${raw.slice(-6)}`;
+  }
+
+  function resolveNsfwVideoRenameKey(item) {
+    if (!item) return '';
+    return String(
+      item.dataset.postId
+      || ''
+    ).trim();
+  }
+
+  function extractNsfwVideoPostId(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return '';
+    const direct = raw.match(/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/g);
+    return direct && direct.length ? direct[direct.length - 1] : '';
+  }
+
+  function getNsfwStoredVideoTitle(item) {
+    if (!item) return '';
+    return String(
+      item.dataset.displayName
+      || ''
+    ).trim();
+  }
+
+  async function setNsfwStoredVideoTitle(item, title) {
+    const postId = resolveNsfwVideoRenameKey(item)
+      || extractNsfwVideoPostId(item.dataset.videoUrl || '')
+      || extractNsfwVideoPostId(item.dataset.taskId || '')
+      || extractNsfwVideoPostId(item.dataset.name || '');
+    if (!postId) {
+      throw new Error('missing_post_id');
+    }
+    const authHeader = await ensurePublicKey();
+    if (authHeader === null) {
+      throw new Error('missing_public_key');
+    }
+    const res = await fetch('/v1/public/video/rename', {
+      method: 'POST',
+      headers: {
+        ...buildAuthHeaders(authHeader),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        post_id: postId,
+        name: String(item.dataset.videoUrl || '').trim(),
+        display_name: String(title || '').trim(),
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.status !== 'success') {
+      throw new Error(data.detail || 'rename_failed');
+    }
+    item.dataset.postId = postId;
+    item.dataset.displayName = String(data.result?.display_name || '');
+  }
+
+  function applyNsfwVideoCardTitle(item, fallbackTitle = '') {
+    if (!item) return;
+    const titleEl = item.querySelector('.video-item-title');
+    if (!titleEl) return;
+    const baseTitle = String(item.dataset.defaultTitle || fallbackTitle || titleEl.textContent || '').trim() || '任务';
+    item.dataset.defaultTitle = baseTitle;
+    const stored = getNsfwStoredVideoTitle(item);
+    titleEl.textContent = stored || baseTitle;
   }
 
   function getParentMemoryApi() {
@@ -1249,18 +1446,21 @@
     const item = document.createElement('div');
     item.className = 'video-item';
     item.dataset.taskId = taskId;
+    item.dataset.defaultTitle = `任务 ${index}`;
     item.innerHTML = `
       <div class="video-item-head">
         <div class="video-item-title">任务 ${index}</div>
         <div class="video-item-status running">排队中</div>
       </div>
       <div class="video-body">等待上游返回视频流...</div>
-      <div class="video-actions">
-        <a class="geist-button-outline text-xs px-3 hidden video-open" target="_blank" rel="noopener">打开</a>
-        <button class="geist-button-outline text-xs px-3 video-download" type="button" disabled>下载</button>
-      </div>
-    `;
+        <div class="video-actions">
+          <a class="geist-button-outline text-xs px-3 hidden video-open" target="_blank" rel="noopener">打开</a>
+          <button class="geist-button-outline text-xs px-3 video-download" type="button" disabled>下载</button>
+          <button class="geist-button-outline text-xs px-3 video-rename" type="button" disabled>重命名</button>
+        </div>
+      `;
     videoResults.appendChild(item);
+    applyNsfwVideoCardTitle(item, `任务 ${index}`);
     return item;
   }
 
@@ -1288,7 +1488,14 @@
     if (!item) return;
     const open = item.querySelector('.video-open');
     const download = item.querySelector('.video-download');
+    const rename = item.querySelector('.video-rename');
     item.dataset.videoUrl = url || '';
+    if (!item.dataset.postId && url) {
+      const resolvedPostId = extractNsfwVideoPostId(url);
+      if (resolvedPostId) {
+        item.dataset.postId = resolvedPostId;
+      }
+    }
     if (open) {
       if (url) {
         open.href = url;
@@ -1302,6 +1509,10 @@
       download.disabled = !url;
       download.dataset.url = url || '';
     }
+    if (rename) {
+      rename.disabled = !url;
+    }
+    applyNsfwVideoCardTitle(item);
   }
 
   function renderVideoHtml(item, html) {
@@ -1642,6 +1853,31 @@
     videoResults.addEventListener('click', async (event) => {
       const target = event.target;
       if (!(target instanceof HTMLElement)) return;
+      const card = target.closest('.video-item');
+      if (!card) return;
+        if (target.classList.contains('video-rename')) {
+          if (target.disabled) return;
+          const currentTitle = String(card.querySelector('.video-item-title')?.textContent || '').trim();
+          const nextTitle = await openVideoRenameDialog(currentTitle);
+          if (nextTitle === null) return;
+          const safeTitle = String(nextTitle || '').trim();
+          try {
+            await setNsfwStoredVideoTitle(card, safeTitle);
+          } catch (error) {
+            console.warn('[NSFW 视频重命名] 保存失败', {
+              error: String(error && error.message ? error.message : error || ''),
+              postId: card.dataset.postId || '',
+              videoUrl: card.dataset.videoUrl || '',
+              taskId: card.dataset.taskId || '',
+              name: card.dataset.name || '',
+            });
+            toast('视频名称保存失败', 'error');
+            return;
+          }
+          applyNsfwVideoCardTitle(card);
+          toast(safeTitle ? '已更新视频名称' : '已恢复默认名称', 'success');
+          return;
+        }
       if (!target.classList.contains('video-download')) return;
 
       const url = String(target.dataset.url || '');
@@ -1818,4 +2054,174 @@
   updateCounters();
   updateImageButtons();
   updateVideoButtons();
+
+  /**
+   * NSFW 工作台 双行 Sticky Bar 初始化（移动端专属）
+   */
+  function initNsfwStickyBar() {
+    /* 仅移动端执行，PC 下退出避免干扰 */
+    if (!window.matchMedia('(max-width: 900px)').matches) return;
+
+    /* --- 代理映射（只代理两个垃圾桶，imNextBatchBtn 已移除） --- */
+    const proxyMap = {
+      imClearImagesBtn: 'clearImagesBtn',
+      imClearVideosBtn: 'clearVideosBtn',
+    };
+    Object.entries(proxyMap).forEach(([sId, oId]) => {
+      const sEl = document.getElementById(sId);
+      const oEl = document.getElementById(oId);
+      if (sEl && oEl) sEl.addEventListener('click', () => oEl.click());
+    });
+
+    /* --- 候选图主按钮：生成6张 / 再来6张 / 停止候选 --- */
+    const imGenBtn = document.getElementById('imGenerateBtn');
+    const genPlayIcon = imGenBtn && imGenBtn.querySelector('.nsfw-btn-play');
+    const genStopIcon = imGenBtn && imGenBtn.querySelector('.nsfw-btn-stop');
+    const genLabel = imGenBtn && imGenBtn.querySelector('.nsfw-btn-label');
+
+    function syncGenBtn() {
+      if (!imGenBtn) return;
+      const isRunning = generateBatchBtn && generateBatchBtn.dataset.running === '1';
+      /* 判断是否已经有候选图：imageCount 不为 "0 张" */
+      const hasImages = imageCount && String(imageCount.textContent || '').trim() !== '0 张';
+      imGenBtn.classList.toggle('is-stop', isRunning);
+      if (genPlayIcon) genPlayIcon.style.display = isRunning ? 'none' : '';
+      if (genStopIcon) genStopIcon.style.display = isRunning ? '' : 'none';
+      if (genLabel) {
+        if (isRunning) {
+          genLabel.textContent = '停止候选';
+        } else if (hasImages) {
+          genLabel.textContent = '再来 6 张';
+        } else {
+          genLabel.textContent = '生成 6 张';
+        }
+      }
+    }
+
+    if (imGenBtn) {
+      imGenBtn.addEventListener('click', () => {
+        const isRunning = generateBatchBtn && generateBatchBtn.dataset.running === '1';
+        if (isRunning) {
+          stopBatchBtn && stopBatchBtn.click();
+        } else {
+          /* 再来一批 或 生成 6 张，都走 nextBatchBtn（已有图时） / generateBatchBtn（无图时） */
+          const hasImages = imageCount && String(imageCount.textContent || '').trim() !== '0 张';
+          (hasImages ? nextBatchBtn : generateBatchBtn) && (hasImages ? nextBatchBtn : generateBatchBtn).click();
+        }
+      });
+    }
+
+    if (generateBatchBtn) {
+      new MutationObserver(syncGenBtn).observe(generateBatchBtn, { attributes: true, attributeFilter: ['data-running', 'disabled'] });
+    }
+    /* 同时观察 imageCount 变化以切换按钮文字 */
+    if (imageCount) {
+      new MutationObserver(syncGenBtn).observe(imageCount, { characterData: true, childList: true, subtree: true });
+    }
+    syncGenBtn();
+
+    /* --- 视频主按钮：生成视频/中断视频 --- */
+    const imVideoBtn = document.getElementById('imStartVideoBtn');
+    const vidPlayIcon = imVideoBtn && imVideoBtn.querySelector('.nsfw-btn-play');
+    const vidStopIcon = imVideoBtn && imVideoBtn.querySelector('.nsfw-btn-stop');
+    const vidLabel = imVideoBtn && imVideoBtn.querySelector('.nsfw-btn-label');
+
+    function syncVideoBtn() {
+      if (!imVideoBtn) return;
+      const isRunning = startVideoBtn && startVideoBtn.dataset.running === '1';
+      const hasSelected = startVideoBtn && !startVideoBtn.disabled;
+      imVideoBtn.classList.toggle('is-stop', isRunning);
+      imVideoBtn.disabled = !isRunning && !hasSelected;
+      if (vidPlayIcon) vidPlayIcon.style.display = isRunning ? 'none' : '';
+      if (vidStopIcon) vidStopIcon.style.display = isRunning ? '' : 'none';
+      if (vidLabel) vidLabel.textContent = isRunning ? '中断视频' : '生成视频';
+    }
+
+    if (imVideoBtn) {
+      imVideoBtn.addEventListener('click', () => {
+        const isRunning = startVideoBtn && startVideoBtn.dataset.running === '1';
+        (isRunning ? stopVideoBtn : startVideoBtn) && (isRunning ? stopVideoBtn : startVideoBtn).click();
+      });
+    }
+    if (startVideoBtn) {
+      new MutationObserver(syncVideoBtn).observe(startVideoBtn, { attributes: true, attributeFilter: ['data-running', 'disabled'] });
+    }
+    syncVideoBtn();
+
+    /* --- 候选图已选状态同步 → 第二行文字高亮（垃圾桶始终可点） --- */
+    const videoRow = document.getElementById('nsfwVideoRow');
+    const selectedLabel = document.getElementById('nsfwSelectedLabel');
+
+    function syncSelected() {
+      if (!selectedMeta || !videoRow || !selectedLabel) return;
+      const text = String(selectedMeta.textContent || '').trim();
+      const hasSelected = !text.includes('未选择');
+      videoRow.classList.toggle('has-selected', hasSelected);
+      if (hasSelected) {
+        selectedLabel.textContent = text.length > 22 ? text.slice(0, 22) + '…' : text;
+      } else {
+        selectedLabel.textContent = '未选择候选图';
+      }
+      syncVideoBtn();
+    }
+
+    if (selectedMeta) {
+      new MutationObserver(syncSelected).observe(selectedMeta, { characterData: true, childList: true, subtree: true });
+      syncSelected();
+    }
+
+    /* --- 设置 Bottom Sheet --- */
+    const settingsBtn = document.getElementById('nsfwSettingsBtn');
+    const settingsOverlay = document.getElementById('nsfwSettingsOverlay');
+
+    let settingsSheet = document.getElementById('nsfwSettingsSheet');
+    if (!settingsSheet) {
+      settingsSheet = document.createElement('div');
+      settingsSheet.id = 'nsfwSettingsSheet';
+      settingsSheet.className = 'nsfw-settings-sheet';
+
+      const handle = document.createElement('div');
+      handle.className = 'nsfw-settings-sheet-handle';
+      settingsSheet.appendChild(handle);
+
+      const titleEl = document.createElement('div');
+      titleEl.className = 'nsfw-settings-sheet-title';
+      titleEl.textContent = '生成参数';
+      settingsSheet.appendChild(titleEl);
+
+      /* 将非 textarea 的参数 field 移入 sheet */
+      const formGrid = document.querySelector('.form-grid');
+      if (formGrid) {
+        const nonWideFields = formGrid.querySelectorAll('.field:not(.field-wide)');
+        const sheetGrid = document.createElement('div');
+        sheetGrid.className = 'form-grid';
+        sheetGrid.style.cssText = 'grid-template-columns: 1fr 1fr; gap: 10px 14px;';
+        nonWideFields.forEach(f => sheetGrid.appendChild(f));
+        settingsSheet.appendChild(sheetGrid);
+      }
+
+      document.body.appendChild(settingsSheet);
+    }
+
+    const openSettings = () => {
+      if (!settingsSheet || !settingsOverlay) return;
+      settingsOverlay.classList.add('active');
+      requestAnimationFrame(() => settingsSheet.classList.add('open'));
+    };
+    const closeSettings = () => {
+      if (!settingsSheet || !settingsOverlay) return;
+      settingsSheet.classList.remove('open');
+      settingsOverlay.classList.remove('active');
+    };
+
+    if (settingsBtn) settingsBtn.addEventListener('click', openSettings);
+    if (settingsOverlay) settingsOverlay.addEventListener('click', closeSettings);
+    const sheetHandle = settingsSheet && settingsSheet.querySelector('.nsfw-settings-sheet-handle');
+    if (sheetHandle) sheetHandle.addEventListener('click', closeSettings);
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && settingsSheet && settingsSheet.classList.contains('open')) closeSettings();
+    });
+  }
+
+  initNsfwStickyBar();
 })();

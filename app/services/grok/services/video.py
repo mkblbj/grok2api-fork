@@ -35,10 +35,10 @@ from app.services.reverse.app_chat import AppChatReverse
 from app.services.reverse.media_post import MediaPostReverse
 from app.services.reverse.video_upscale import VideoUpscaleReverse
 from app.services.reverse.assets_list import AssetsListReverse
+from app.services.grok.utils.upload import UploadService
 
 _VIDEO_SEMAPHORE = None
 _VIDEO_SEM_VALUE = 0
-
 def _get_video_semaphore() -> asyncio.Semaphore:
     """Reverse 接口并发控制（video 服务）。"""
     global _VIDEO_SEMAPHORE, _VIDEO_SEM_VALUE
@@ -99,6 +99,62 @@ async def _canonicalize_parent_media_url(
     return VideoService._build_imagine_public_url(parent_post_id)
 
 
+def _normalize_assets_url(value: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("http://") or raw.startswith("https://"):
+        return raw
+    if raw.startswith("/"):
+        return f"https://assets.grok.com{raw}"
+    return f"https://assets.grok.com/{raw}"
+
+def _log_final_video_payload(
+    *,
+    message: str,
+    file_attachments: list[str] | None = None,
+    tool_overrides: dict | None = None,
+    model_config_override: dict | None = None,
+    mode: str | None = None,
+) -> None:
+    payload = {
+        "message": str(message or ""),
+        "fileAttachments": [
+            str(item or "").strip()
+            for item in (file_attachments or [])
+            if str(item or "").strip()
+        ],
+        "toolOverrides": tool_overrides or {},
+        "modelConfigOverride": model_config_override or {},
+        "mode": mode,
+    }
+    try:
+        payload_text = orjson.dumps(payload, option=orjson.OPT_INDENT_2).decode("utf-8")
+    except Exception:
+        payload_text = str(payload)
+    logger.info(f"Video upstream payload before send:\n{payload_text}")
+
+
+def _log_raw_video_stream_event(raw_text: str) -> None:
+    return
+
+
+def _truncate_video_stream_line(raw_text: str, limit: int = 4000) -> str:
+    text = str(raw_text or "")
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}...(len={len(text)})"
+
+
+def _log_video_stream_line(*, stage: str, raw_text: str) -> None:
+    return
+
+
+def _log_video_stream_end(*, stage: str, reason: str, extra: str = "") -> None:
+    suffix = f", {extra}" if extra else ""
+    logger.info(f"Video upstream stream ended ({stage}): reason={reason}{suffix}")
+
+
 def _classify_video_error(exc: Exception) -> tuple[str, str, int]:
     """将底层异常归一化为用户可读错误。"""
     text = str(exc or "").lower()
@@ -139,12 +195,12 @@ async def _try_log_video_share_link(
     *,
     local_url: str = "",
     thumbnail_url: str = "",
-) -> None:
+) -> str:
     """视频生成完成后尝试创建分享链接并写入元数据。"""
     token_text = str(token or "").strip()
     post_text = str(post_id or "").strip()
     if not token_text or not post_text:
-        return
+        return ""
     try:
         logger.info(f"Video create-link attempt: post_id={post_text}")
         async with AsyncSession() as session:
@@ -168,12 +224,47 @@ async def _try_log_video_share_link(
                 "Video create-link completed without shareLink: "
                 f"post_id={post_text}, metadata_path={metadata_path or '-'}"
             )
+        return share_link
     except Exception as e:
         details = getattr(e, "details", None)
         logger.warning(
             "Video create-link failed: "
             f"post_id={post_text}, error={e}, details={details}"
         )
+        return ""
+
+
+async def _fetch_share_page_media_urls(share_link: str) -> tuple[str, str]:
+    share_text = str(share_link or "").strip()
+    if not share_text:
+        return "", ""
+    try:
+        async with AsyncSession() as session:
+            response = await session.get(share_text, timeout=get_config("video.timeout"))
+        html = str(getattr(response, "text", "") or "")
+        if not html:
+            return "", ""
+        video_match = re.search(
+            r'<meta\s+property="og:video"\s+content="([^"]+)"',
+            html,
+            flags=re.IGNORECASE,
+        )
+        image_match = re.search(
+            r'<meta\s+property="og:image"\s+content="([^"]+)"',
+            html,
+            flags=re.IGNORECASE,
+        )
+        video_url = str(video_match.group(1) if video_match else "").strip()
+        image_url = str(image_match.group(1) if image_match else "").strip()
+        if video_url or image_url:
+            logger.info(
+                "Video share page meta resolved: "
+                f"share_link={share_text}, video_url={video_url or '-'}, image_url={image_url or '-'}"
+            )
+        return video_url, image_url
+    except Exception as e:
+        logger.warning(f"Video share page fetch failed: share_link={share_text}, error={e}")
+        return "", ""
 
 
 class VideoService:
@@ -358,6 +449,231 @@ class VideoService:
             token, prompt="", media_type="MEDIA_POST_TYPE_IMAGE", media_url=image_url
         )
 
+    async def _resolve_reference_source_url(
+        self,
+        token: str,
+        item: dict[str, Any],
+    ) -> str:
+        parent_post_id = str(item.get("parent_post_id") or "").strip()
+        image_url = str(item.get("image_url") or "").strip()
+        source_image_url = str(item.get("source_image_url") or "").strip()
+
+        if parent_post_id:
+            return await _canonicalize_parent_media_url(
+                token,
+                parent_post_id,
+                source_image_url or image_url,
+            )
+        return source_image_url or image_url
+
+    async def _upload_reference_items(
+        self,
+        token: str,
+        reference_items: list[dict[str, Any]],
+    ) -> list[dict[str, str]]:
+        uploaded: list[dict[str, str]] = []
+        upload_service = UploadService()
+        try:
+            for index, item in enumerate(reference_items):
+                source_url = await self._resolve_reference_source_url(token, item)
+                if not source_url:
+                    raise ValidationException(f"第 {index + 1} 张参考图缺少可用来源")
+                uploaded_file_id, file_uri = await upload_service.upload_file(
+                    source_url, token
+                )
+                file_id = str(uploaded_file_id or "").strip()
+                asset_url = _normalize_assets_url(file_uri)
+                uploaded.append(
+                    {
+                        "file_id": str(file_id or "").strip(),
+                        "asset_url": asset_url,
+                        "source_url": source_url,
+                        "parent_post_id": str(item.get("parent_post_id") or "").strip(),
+                        "mention_alias": str(item.get("mention_alias") or "").strip(),
+                    }
+                )
+        finally:
+            await upload_service.close()
+        return uploaded
+
+    async def _prepare_reference_video_inputs(
+        self,
+        token: str,
+        reference_items: list[dict[str, Any]],
+    ) -> tuple[str, list[dict[str, str]]]:
+        primary_parent_post_id = ""
+        prepared_items: list[dict[str, str]] = []
+        upload_candidates: list[dict[str, Any]] = []
+
+        for index, item in enumerate(reference_items):
+            normalized_item = dict(item or {})
+            source_url = await self._resolve_reference_source_url(token, normalized_item)
+            if not source_url:
+                raise ValidationException(f"第 {index + 1} 张参考图缺少可用来源")
+
+            current_parent_post_id = str(
+                normalized_item.get("parent_post_id") or ""
+            ).strip()
+            mention_alias = str(normalized_item.get("mention_alias") or "").strip()
+
+            if current_parent_post_id and not primary_parent_post_id:
+                primary_parent_post_id = current_parent_post_id
+                prepared_items.append(
+                    {
+                        "file_id": current_parent_post_id,
+                        "asset_url": source_url,
+                        "source_url": source_url,
+                        "parent_post_id": current_parent_post_id,
+                        "mention_alias": mention_alias,
+                        "direct_parent": "1",
+                    }
+                )
+                continue
+
+            normalized_item["source_image_url"] = source_url
+            upload_candidates.append(normalized_item)
+
+        if upload_candidates:
+            uploaded_items = await self._upload_reference_items(token, upload_candidates)
+            for item in uploaded_items:
+                item["direct_parent"] = "0"
+            prepared_items.extend(uploaded_items)
+
+        return primary_parent_post_id, prepared_items
+
+    async def generate_from_reference_items(
+        self,
+        token: str,
+        prompt: str,
+        reference_items: list[dict[str, Any]],
+        aspect_ratio: str = "3:2",
+        video_length: int = 6,
+        resolution: str = "480p",
+        preset: str = "normal",
+    ) -> AsyncGenerator[bytes, None]:
+        token_tag = _token_tag(token)
+        primary_parent_post_id, uploaded_refs = await self._prepare_reference_video_inputs(
+            token, reference_items
+        )
+        if not uploaded_refs:
+            raise ValidationException("至少需要 1 张参考图")
+
+        prompt_text = (prompt or "").strip()
+        alias_map: dict[str, str] = {}
+        ref_tokens: list[str] = []
+        for index, item in enumerate(uploaded_refs, start=1):
+            file_id = str(item.get("file_id") or "").strip()
+            if not file_id:
+                continue
+            token_text = f"@{file_id}"
+            ref_tokens.append(token_text)
+            alias = str(item.get("mention_alias") or "").strip() or f"Image {index}"
+            alias_map[f"@{alias}"] = token_text
+            alias_map[f"@{alias.replace(' ', '')}"] = token_text
+
+        for alias, token_text in alias_map.items():
+            if alias in prompt_text:
+                prompt_text = prompt_text.replace(alias, token_text)
+
+        if ref_tokens:
+            has_mentions = any(token_text in prompt_text for token_text in ref_tokens)
+            if not has_mentions:
+                prompt_text = f"{' '.join(ref_tokens)} {prompt_text}".strip()
+
+        official_mode = "custom" if VideoService.is_meaningful_video_prompt(prompt_text) else "custom"
+        post_id = await self.create_post(token, prompt_text, media_type="MEDIA_POST_TYPE_VIDEO")
+        image_references = [item["asset_url"] for item in uploaded_refs if item.get("asset_url")]
+        file_attachments = [
+            str(item.get("file_id") or "").strip()
+            for item in uploaded_refs
+            if str(item.get("file_id") or "").strip() and str(item.get("direct_parent") or "") != "1"
+        ]
+        message = f"{prompt_text} --mode=custom".strip()
+        model_config_override = {
+            "modelMap": {
+                "videoGenModelConfig": {
+                    "parentPostId": primary_parent_post_id or post_id,
+                    "aspectRatio": aspect_ratio,
+                    "videoLength": video_length,
+                    "resolutionName": resolution,
+                    "isReferenceToVideo": True,
+                    "imageReferences": image_references,
+                }
+            }
+        }
+        moderated_max_retry = max(1, int(get_config("video.moderated_max_retry", 5)))
+
+        logger.info(
+            "Multi-reference video request prepared: "
+            f"token={token_tag}, reference_count={len(uploaded_refs)}, post_id={post_id}, "
+            f"resolution={resolution}, video_length={video_length}, ratio={aspect_ratio}, mode={official_mode}"
+        )
+
+        async def _stream():
+            for attempt in range(1, moderated_max_retry + 1):
+                session = AsyncSession()
+                moderated_hit = False
+                try:
+                    async with _get_video_semaphore():
+                        _log_final_video_payload(
+                            message=message,
+                            file_attachments=file_attachments,
+                            tool_overrides={"videoGen": True},
+                            model_config_override=model_config_override,
+                            mode=official_mode,
+                        )
+                        stream_response = await AppChatReverse.request(
+                            session,
+                            token,
+                            message=message,
+                            model="grok-3",
+                            mode=official_mode,
+                            file_attachments=file_attachments,
+                            tool_overrides={"videoGen": True},
+                            model_config_override=model_config_override,
+                        )
+                        logger.info(
+                            "Multi-reference video generation started: "
+                            f"token={token_tag}, post_id={post_id}, attempt={attempt}/{moderated_max_retry}"
+                        )
+                        async for line in stream_response:
+                            if self._is_moderated_line(line):
+                                moderated_hit = True
+                                logger.warning(
+                                    f"Multi-reference video moderated: token={token_tag}, retry {attempt}/{moderated_max_retry}"
+                                )
+                                break
+                            yield line
+
+                    if not moderated_hit:
+                        return
+                    if attempt < moderated_max_retry:
+                        await asyncio.sleep(1.2)
+                        continue
+                    raise UpstreamException(
+                        "Video blocked by moderation",
+                        status_code=400,
+                        details={"moderated": True, "attempts": moderated_max_retry},
+                    )
+                except Exception as e:
+                    logger.error(f"Multi-reference video generation error: {e}")
+                    if isinstance(e, AppException):
+                        raise
+                    msg, code, status = _classify_video_error(e)
+                    raise AppException(
+                        message=msg,
+                        error_type=ErrorType.SERVER.value if status >= 500 else ErrorType.INVALID_REQUEST.value,
+                        code=code,
+                        status_code=status,
+                    )
+                finally:
+                    try:
+                        await session.close()
+                    except Exception:
+                        pass
+
+        return _stream()
+
     async def generate(
         self,
         token: str,
@@ -397,6 +713,13 @@ class VideoService:
                 moderated_hit = False
                 try:
                     async with _get_video_semaphore():
+                        _log_final_video_payload(
+                            message=message,
+                            file_attachments=[],
+                            tool_overrides={"videoGen": True},
+                            model_config_override=model_config_override,
+                            mode=official_mode,
+                        )
                         stream_response = await AppChatReverse.request(
                             session,
                             token,
@@ -459,18 +782,31 @@ class VideoService:
     ) -> AsyncGenerator[bytes, None]:
         """Generate video from image."""
         token_tag = _token_tag(token)
+        normalized_image_url = str(image_url or "").strip()
+        if normalized_image_url.startswith("data:"):
+            upload_service = UploadService()
+            try:
+                _, file_uri = await upload_service.upload_file(normalized_image_url, token)
+                normalized_image_url = f"https://assets.grok.com/{file_uri}"
+                logger.info(
+                    "Image to video source uploaded before generation: "
+                    f"token={token_tag}, asset_url={normalized_image_url}"
+                )
+            finally:
+                await upload_service.close()
+
         # 确定逻辑上的 mode
         is_custom = VideoService.is_meaningful_video_prompt(prompt)
         official_mode = "custom" if is_custom else VideoService._map_preset_to_mode(preset)
 
         logger.info(
-            f"Image to video: token={token_tag}, prompt='{prompt[:50]}...', image={image_url[:80]}, mode={official_mode}"
+            f"Image to video: token={token_tag}, prompt='{prompt[:50]}...', image={normalized_image_url[:80]}, mode={official_mode}"
         )
-        post_id = await self.create_image_post(token, image_url)
+        post_id = await self.create_image_post(token, normalized_image_url)
         message = self._build_video_message(
             prompt=prompt,
             preset=preset,
-            source_image_url=image_url,
+            source_image_url=normalized_image_url,
         )
         model_config_override = {
             "modelMap": {
@@ -491,6 +827,13 @@ class VideoService:
                 moderated_hit = False
                 try:
                     async with _get_video_semaphore():
+                        _log_final_video_payload(
+                            message=message,
+                            file_attachments=[],
+                            tool_overrides={"videoGen": True},
+                            model_config_override=model_config_override,
+                            mode=official_mode,
+                        )
                         stream_response = await AppChatReverse.request(
                             session,
                             token,
@@ -621,6 +964,13 @@ class VideoService:
                 moderated_hit = False
                 try:
                     async with _get_video_semaphore():
+                        _log_final_video_payload(
+                            message=message,
+                            file_attachments=[],
+                            tool_overrides={"videoGen": True},
+                            model_config_override=model_config_override,
+                            mode=official_mode,
+                        )
                         stream_response = await AppChatReverse.request(
                             session,
                             token,
@@ -756,6 +1106,13 @@ class VideoService:
                 moderated_hit = False
                 try:
                     async with _get_video_semaphore():
+                        _log_final_video_payload(
+                            message=message,
+                            file_attachments=file_attachments,
+                            tool_overrides={"videoGen": True},
+                            model_config_override=model_config_override,
+                            mode=mode,
+                        )
                         stream_response = await AppChatReverse.request(
                             session,
                             token,
@@ -827,6 +1184,8 @@ class VideoService:
         file_attachment_id: str | None = None,
         stitch_with_extend: bool = True,
         source_image_url: str | None = None,
+        reference_items: list[dict[str, Any]] | None = None,
+        single_image_mode: str = "frame",
     ):
         """Video generation entrypoint."""
         # Get token via intelligent routing.
@@ -844,11 +1203,22 @@ class VideoService:
 
         # Extract content.
         from app.services.grok.services.chat import MessageExtractor
-        from app.services.grok.utils.upload import UploadService
 
         prompt, file_attachments, image_attachments = MessageExtractor.extract(messages)
         parent_post_id = (parent_post_id or "").strip() or None
         source_image_url = (source_image_url or "").strip()
+        reference_items = [item for item in (reference_items or []) if isinstance(item, dict)]
+        if image_attachments and not reference_items:
+            reference_items = [
+                {
+                    "parent_post_id": "",
+                    "image_url": str(image_url or "").strip(),
+                    "source_image_url": str(image_url or "").strip(),
+                    "mention_alias": f"Image {index}",
+                }
+                for index, image_url in enumerate(image_attachments, start=1)
+                if str(image_url or "").strip()
+            ]
         used_tokens: set[str] = set()
 
         for attempt in range(max_token_retries):
@@ -881,7 +1251,7 @@ class VideoService:
             try:
                 # Handle image attachments.
                 image_url = None
-                if (not parent_post_id) and image_attachments:
+                if (not parent_post_id) and image_attachments and not reference_items:
                     upload_service = UploadService()
                     try:
                         for attach_data in image_attachments:
@@ -911,6 +1281,16 @@ class VideoService:
                         preset=preset,
                         stitch_with_extend=stitch_with_extend,
                     )
+                elif len(reference_items) > 1:
+                    response = await service.generate_from_reference_items(
+                        token=token,
+                        prompt=prompt,
+                        reference_items=reference_items,
+                        aspect_ratio=aspect_ratio,
+                        video_length=video_length,
+                        resolution=resolution,
+                        preset=preset,
+                    )
                 elif parent_post_id:
                     response = await service.generate_from_parent_post(
                         token=token,
@@ -922,6 +1302,42 @@ class VideoService:
                         resolution=resolution,
                         preset=preset,
                     )
+                elif len(reference_items) == 1:
+                    item = reference_items[0]
+                    single_parent_post_id = str(item.get("parent_post_id") or "").strip()
+                    single_source_image_url = str(item.get("source_image_url") or item.get("image_url") or "").strip()
+                    effective_single_image_mode = str(single_image_mode or "frame").strip().lower() or "frame"
+                    if single_parent_post_id:
+                        response = await service.generate_from_parent_post(
+                            token=token,
+                            prompt=prompt,
+                            parent_post_id=single_parent_post_id,
+                            source_image_url=single_source_image_url,
+                            aspect_ratio=aspect_ratio,
+                            video_length=video_length,
+                            resolution=resolution,
+                            preset=preset,
+                        )
+                    elif effective_single_image_mode == "reference":
+                        response = await service.generate_from_reference_items(
+                            token=token,
+                            prompt=prompt,
+                            reference_items=reference_items,
+                            aspect_ratio=aspect_ratio,
+                            video_length=video_length,
+                            resolution=resolution,
+                            preset=preset,
+                        )
+                    else:
+                        response = await service.generate_from_image(
+                            token,
+                            prompt,
+                            single_source_image_url,
+                            aspect_ratio,
+                            video_length,
+                            resolution,
+                            preset,
+                        )
                 elif image_url:
                     response = await service.generate_from_image(
                         token,
@@ -949,13 +1365,17 @@ class VideoService:
                         token,
                         show_think,
                         upscale_on_finish=should_upscale,
+                        idle_timeout_override=None,
                     )
                     return wrap_stream_with_usage(
                         processor.process(response), token_mgr, token, model
                     )
 
                 result = await VideoCollectProcessor(
-                    model, token, upscale_on_finish=should_upscale
+                    model,
+                    token,
+                    upscale_on_finish=should_upscale,
+                    idle_timeout_override=None,
                 ).process(response)
                 try:
                     model_info = ModelService.get(model)
@@ -1008,6 +1428,7 @@ class VideoStreamProcessor(BaseProcessor):
         token: str = "",
         show_think: bool = None,
         upscale_on_finish: bool = False,
+        idle_timeout_override: float | None = None,
     ):
         super().__init__(model, token)
         self.response_id: Optional[str] = None
@@ -1016,6 +1437,7 @@ class VideoStreamProcessor(BaseProcessor):
 
         self.show_think = bool(show_think)
         self.upscale_on_finish = bool(upscale_on_finish)
+        self.idle_timeout_override = idle_timeout_override
 
     @staticmethod
     def _extract_video_id(video_url: str) -> str:
@@ -1050,6 +1472,108 @@ class VideoStreamProcessor(BaseProcessor):
             logger.warning(f"Video upscale failed: {e}")
         return video_url
 
+    async def _try_render_from_post(
+        self,
+        *,
+        post_id: str,
+        progress: int = 0,
+        thumbnail_url: str = "",
+    ) -> str:
+        post_text = str(post_id or "").strip()
+        if not post_text or not self.token:
+            return ""
+        logger.info(
+            "Video stream high-progress fallback: "
+            f"try create-link/media-post lookup, post_id={post_text}, progress={progress}"
+        )
+        share_link = await _try_log_video_share_link(
+            self.token,
+            post_text,
+            thumbnail_url=thumbnail_url,
+        )
+        if share_link:
+            share_video_url, share_thumb_url = await _fetch_share_page_media_urls(share_link)
+            if share_video_url:
+                render_started_at = time.perf_counter()
+                logger.info(
+                    "Video stream high-progress share-link render started: "
+                    f"post_id={post_text}, media_url={share_video_url}, thumbnail_url={share_thumb_url or thumbnail_url or '-'}"
+                )
+                rendered = await self._get_dl().render_video(
+                    share_video_url,
+                    self.token,
+                    share_thumb_url or thumbnail_url,
+                )
+                render_duration_ms = (time.perf_counter() - render_started_at) * 1000
+                logger.info(
+                    "Video stream high-progress share-link render completed: "
+                    f"post_id={post_text}, duration_ms={render_duration_ms:.2f}, rendered={rendered}"
+                )
+                return rendered
+        post = await _fetch_media_post_info(self.token, post_text)
+        media_url = _normalize_assets_url(str(post.get("mediaUrl") or "").strip())
+        thumb_url = _normalize_assets_url(
+            str(post.get("thumbnailImageUrl") or thumbnail_url or "").strip()
+        )
+        if not media_url:
+            logger.info(
+                "Video stream high-progress fallback miss: "
+                f"post_id={post_text}, progress={progress}"
+            )
+            return ""
+        render_started_at = time.perf_counter()
+        logger.info(
+            "Video stream high-progress fallback render started: "
+            f"post_id={post_text}, media_url={media_url}, thumbnail_url={thumb_url or '-'}"
+        )
+        rendered = await self._get_dl().render_video(media_url, self.token, thumb_url)
+        render_duration_ms = (time.perf_counter() - render_started_at) * 1000
+        logger.info(
+            "Video stream high-progress fallback render completed: "
+            f"post_id={post_text}, duration_ms={render_duration_ms:.2f}, rendered={rendered}"
+        )
+        return rendered
+
+    async def _try_render_from_post_with_retry(
+        self,
+        *,
+        post_id: str,
+        progress: int = 0,
+        thumbnail_url: str = "",
+        retry_delay_seconds: int = 30,
+    ) -> str:
+        rendered = await self._try_render_from_post(
+            post_id=post_id,
+            progress=progress,
+            thumbnail_url=thumbnail_url,
+        )
+        if rendered:
+            return rendered
+        logger.info(
+            "Video stream high-progress fallback retry scheduled: "
+            f"post_id={post_id}, progress={progress}, delay={retry_delay_seconds}s"
+        )
+        await asyncio.sleep(max(1, int(retry_delay_seconds)))
+        return await self._try_render_from_post(
+            post_id=post_id,
+            progress=progress,
+            thumbnail_url=thumbnail_url,
+        )
+
+    async def _wait_before_eof_fallback(
+        self,
+        *,
+        post_id: str,
+        progress: int,
+        wait_seconds: int = 60,
+    ) -> None:
+        delay = max(1, int(wait_seconds))
+        logger.info(
+            "Video stream EOF fallback wait scheduled: "
+            f"post_id={post_id}, progress={progress}, delay={delay}s"
+        )
+        await asyncio.sleep(delay)
+
     def _sse(self, content: str = "", role: str = None, finish: str = None) -> str:
         """Build SSE response."""
         delta = {}
@@ -1074,17 +1598,33 @@ class VideoStreamProcessor(BaseProcessor):
         self, response: AsyncIterable[bytes]
     ) -> AsyncGenerator[str, None]:
         """Process video stream response."""
-        idle_timeout = get_config("video.stream_timeout")
+        idle_timeout = self.idle_timeout_override or get_config("video.stream_timeout")
+        latest_progress = 0
+        latest_video_post_id = ""
+        latest_thumbnail_url = ""
+        final_rendered = False
 
         try:
             async for line in _with_idle_timeout(response, idle_timeout, self.model):
+                raw_line = (
+                    line.decode("utf-8", errors="ignore")
+                    if isinstance(line, (bytes, bytearray))
+                    else str(line)
+                )
+                _log_video_stream_line(stage="stream/raw", raw_text=raw_line)
                 line = _normalize_line(line)
                 if not line:
+                    _log_video_stream_line(
+                        stage="stream/normalized", raw_text="<empty-after-normalize>"
+                    )
                     continue
+                _log_video_stream_line(stage="stream/normalized", raw_text=line)
                 try:
                     data = orjson.loads(line)
                 except orjson.JSONDecodeError:
+                    _log_video_stream_line(stage="stream/non-json", raw_text=line)
                     continue
+                _log_raw_video_stream_event(line)
 
                 resp = data.get("result", {}).get("response", {})
                 is_thinking = bool(resp.get("isThinking"))
@@ -1112,6 +1652,17 @@ class VideoStreamProcessor(BaseProcessor):
 
                 if video_resp := resp.get("streamingVideoGenerationResponse"):
                     progress = video_resp.get("progress", 0)
+                    latest_progress = max(latest_progress, int(progress or 0))
+                    latest_video_post_id = str(
+                        video_resp.get("videoPostId")
+                        or video_resp.get("assetId")
+                        or video_resp.get("videoId")
+                        or latest_video_post_id
+                    ).strip()
+                    latest_thumbnail_url = str(
+                        video_resp.get("thumbnailImageUrl")
+                        or latest_thumbnail_url
+                    ).strip()
 
                     if is_thinking:
                         if not self.show_think:
@@ -1155,6 +1706,7 @@ class VideoStreamProcessor(BaseProcessor):
                                 f"post_id={video_post_id or '-'}, duration_ms={render_duration_ms:.2f}"
                             )
                             yield self._sse(rendered)
+                            final_rendered = True
 
                             logger.info(f"Video generated: {video_url} (post_id={video_post_id})")
                             if video_post_id and self.token:
@@ -1166,15 +1718,73 @@ class VideoStreamProcessor(BaseProcessor):
                                 )
                     continue
 
+            if (not final_rendered) and latest_progress >= 90 and latest_video_post_id:
+                await self._wait_before_eof_fallback(
+                    post_id=latest_video_post_id,
+                    progress=latest_progress,
+                    wait_seconds=60,
+                )
+                rendered = await self._try_render_from_post_with_retry(
+                    post_id=latest_video_post_id,
+                    progress=latest_progress,
+                    thumbnail_url=latest_thumbnail_url,
+                )
+                if rendered:
+                    logger.info(
+                        "Video generated via high-progress fallback: "
+                        f"post_id={latest_video_post_id}, progress={latest_progress}"
+                    )
+                    if latest_video_post_id and self.token:
+                        await _try_log_video_share_link(
+                            self.token,
+                            latest_video_post_id,
+                            local_url=rendered,
+                            thumbnail_url=latest_thumbnail_url,
+                        )
+                    yield self._sse(rendered)
+                    final_rendered = True
+
+            _log_video_stream_end(stage="stream", reason="upstream_eof")
             if self.think_opened:
                 yield self._sse("</think>\n")
             yield self._sse(finish="stop")
             yield "data: [DONE]\n\n"
         except asyncio.CancelledError:
+            _log_video_stream_end(stage="stream", reason="cancelled")
             logger.debug(
                 "Video stream cancelled by client", extra={"model": self.model}
             )
         except StreamIdleTimeoutError as e:
+            if (not final_rendered) and latest_progress >= 90 and latest_video_post_id:
+                rendered = await self._try_render_from_post_with_retry(
+                    post_id=latest_video_post_id,
+                    progress=latest_progress,
+                    thumbnail_url=latest_thumbnail_url,
+                )
+                if rendered:
+                    if self.think_opened:
+                        yield self._sse("</think>\n")
+                        self.think_opened = False
+                    logger.info(
+                        "Video generated via high-progress timeout fallback: "
+                        f"post_id={latest_video_post_id}, progress={latest_progress}"
+                    )
+                    if latest_video_post_id and self.token:
+                        await _try_log_video_share_link(
+                            self.token,
+                            latest_video_post_id,
+                            local_url=rendered,
+                            thumbnail_url=latest_thumbnail_url,
+                        )
+                    yield self._sse(rendered)
+                    yield self._sse(finish="stop")
+                    yield "data: [DONE]\n\n"
+                    return
+            _log_video_stream_end(
+                stage="stream",
+                reason="idle_timeout",
+                extra=f"timeout={idle_timeout}",
+            )
             raise AppException(
                 message="视频生成失败：网络连接异常，请稍后重试",
                 error_type=ErrorType.SERVER.value,
@@ -1182,6 +1792,11 @@ class VideoStreamProcessor(BaseProcessor):
                 status_code=504,
             )
         except RequestsError as e:
+            _log_video_stream_end(
+                stage="stream",
+                reason="request_error",
+                extra=f"error={e}",
+            )
             if _is_http2_error(e):
                 logger.warning(
                     f"HTTP/2 stream error in video: {e}", extra={"model": self.model}
@@ -1202,6 +1817,11 @@ class VideoStreamProcessor(BaseProcessor):
                 status_code=502,
             )
         except Exception as e:
+            _log_video_stream_end(
+                stage="stream",
+                reason="exception",
+                extra=f"type={type(e).__name__}, error={e}",
+            )
             logger.error(
                 f"Video stream processing error: {e}",
                 extra={"model": self.model, "error_type": type(e).__name__},
@@ -1220,9 +1840,16 @@ class VideoStreamProcessor(BaseProcessor):
 class VideoCollectProcessor(BaseProcessor):
     """Video non-stream response processor."""
 
-    def __init__(self, model: str, token: str = "", upscale_on_finish: bool = False):
+    def __init__(
+        self,
+        model: str,
+        token: str = "",
+        upscale_on_finish: bool = False,
+        idle_timeout_override: float | None = None,
+    ):
         super().__init__(model, token)
         self.upscale_on_finish = bool(upscale_on_finish)
+        self.idle_timeout_override = idle_timeout_override
 
     @staticmethod
     def _extract_video_id(video_url: str) -> str:
@@ -1334,17 +1961,29 @@ class VideoCollectProcessor(BaseProcessor):
         content = ""
         fallback_video_id = ""
         fallback_thumb = ""
-        idle_timeout = get_config("video.stream_timeout")
+        idle_timeout = self.idle_timeout_override or get_config("video.stream_timeout")
 
         try:
             async for line in _with_idle_timeout(response, idle_timeout, self.model):
+                raw_line = (
+                    line.decode("utf-8", errors="ignore")
+                    if isinstance(line, (bytes, bytearray))
+                    else str(line)
+                )
+                _log_video_stream_line(stage="collect/raw", raw_text=raw_line)
                 line = _normalize_line(line)
                 if not line:
+                    _log_video_stream_line(
+                        stage="collect/normalized", raw_text="<empty-after-normalize>"
+                    )
                     continue
+                _log_video_stream_line(stage="collect/normalized", raw_text=line)
                 try:
                     data = orjson.loads(line)
                 except orjson.JSONDecodeError:
+                    _log_video_stream_line(stage="collect/non-json", raw_text=line)
                     continue
+                _log_raw_video_stream_event(line)
 
                 resp = data.get("result", {}).get("response", {})
 
@@ -1402,15 +2041,31 @@ class VideoCollectProcessor(BaseProcessor):
                                 fallback_video_id = fid
                                 break
 
+            _log_video_stream_end(
+                stage="collect",
+                reason="upstream_eof",
+                extra=f"has_content={bool(content)}, fallback_video_id={fallback_video_id or '-'}",
+            )
         except asyncio.CancelledError:
+            _log_video_stream_end(stage="collect", reason="cancelled")
             logger.debug(
                 "Video collect cancelled by client", extra={"model": self.model}
             )
         except StreamIdleTimeoutError as e:
+            _log_video_stream_end(
+                stage="collect",
+                reason="idle_timeout",
+                extra=f"timeout={idle_timeout}, fallback_video_id={fallback_video_id or '-'}",
+            )
             logger.warning(
                 f"Video collect idle timeout: {e}", extra={"model": self.model}
             )
         except RequestsError as e:
+            _log_video_stream_end(
+                stage="collect",
+                reason="request_error",
+                extra=f"error={e}, fallback_video_id={fallback_video_id or '-'}",
+            )
             if _is_http2_error(e):
                 logger.warning(
                     f"HTTP/2 stream error in video collect: {e}",
@@ -1433,11 +2088,21 @@ class VideoCollectProcessor(BaseProcessor):
                     extra={"model": self.model},
                 )
                 raise
+            _log_video_stream_end(
+                stage="collect",
+                reason="upstream_exception",
+                extra=f"error={e}, fallback_video_id={fallback_video_id or '-'}",
+            )
             logger.error(
                 f"Video collect upstream error: {e}",
                 extra={"model": self.model, "error_type": type(e).__name__},
             )
         except Exception as e:
+            _log_video_stream_end(
+                stage="collect",
+                reason="exception",
+                extra=f"type={type(e).__name__}, error={e}, fallback_video_id={fallback_video_id or '-'}",
+            )
             logger.error(
                 f"Video collect processing error: {e}",
                 extra={"model": self.model, "error_type": type(e).__name__},
